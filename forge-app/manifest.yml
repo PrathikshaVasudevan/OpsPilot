@@ -25,6 +25,11 @@ resources:
     entry:
       entry: jira-global-page.jsx
       entry-2: jira-issue-panel.jsx
+permissions:
+  scopes:
+    - read:jira-work
+    - search:confluence
+    - read:page:confluence
 app:
   runtime:
     name: nodejs24.x
