@@ -14,6 +14,11 @@ import ForgeReconciler, {
 } from '@forge/react';
 import { requestJira, view } from '@forge/bridge';
 import { loadConfluenceContext } from './confluence-context';
+import {
+  getSafeConfluenceDiagnostics,
+  isDevelopmentForgeEnvironment,
+  logConfluenceStage,
+} from './confluence-diagnostics';
 
 const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -81,6 +86,23 @@ const formatCommentDate = (value) => {
   return Number.isNaN(date.getTime()) ? 'Date unavailable' : date.toLocaleString();
 };
 
+const logPanelStartup = (environmentType) => {
+  if (isDevelopmentForgeEnvironment(environmentType)) {
+    console.info('[OpsPilot] Jira issue panel bundle loaded');
+  }
+};
+
+const logConfluenceDiagnostics = (diagnostics, environmentType) => {
+  if (!isDevelopmentForgeEnvironment(environmentType)) {
+    return;
+  }
+
+  console.info(
+    '[OpsPilot] Confluence relevance diagnostics',
+    getSafeConfluenceDiagnostics(diagnostics)
+  );
+};
+
 const App = () => {
   const [issueState, setIssueState] = React.useState({ status: 'loading' });
   const [commentsState, setCommentsState] = React.useState({ status: 'loading' });
@@ -96,18 +118,39 @@ const App = () => {
     let activeIssueKey = null;
     let contextLoadStarted = false;
     let contextCheckInFlight = false;
+    let startupLogged = false;
 
     const loadConfluence = async (
       issue,
       siteUrl,
       accountId,
+      environmentType,
       requestGeneration
     ) => {
       try {
-        const result = await loadConfluenceContext(issue, siteUrl, accountId);
+        logConfluenceStage('load-started', environmentType);
+        const result = await loadConfluenceContext(
+          issue,
+          siteUrl,
+          accountId,
+          environmentType
+        );
         if (!isCurrent || generation !== requestGeneration) {
           return;
         }
+
+        logConfluenceDiagnostics(result.diagnostics, environmentType);
+        logConfluenceStage('diagnostics-emitted', environmentType);
+        const pages = isDevelopmentForgeEnvironment(environmentType)
+          ? result.pages
+          : result.pages.map((page) => {
+              const safePage = { ...page };
+              delete safePage.relevance;
+              return safePage;
+            });
+        const diagnosticState = isDevelopmentForgeEnvironment(environmentType)
+          ? { diagnostics: result.diagnostics }
+          : {};
 
         if (!result.pages.length) {
           setConfluenceState({
@@ -115,21 +158,28 @@ const App = () => {
             message: result.keywords.length
               ? 'No matching Confluence pages were found.'
               : 'No searchable keywords were found in this issue.',
+            ...diagnosticState,
           });
           return;
         }
 
-        setConfluenceState({ status: 'success', pages: result.pages });
+        setConfluenceState({
+          status: 'success',
+          pages,
+          ...diagnosticState,
+        });
       } catch (error) {
-        if (isCurrent && generation === requestGeneration) {
-          setConfluenceState({
-            status: 'error',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'An unexpected error occurred while searching Confluence.',
-          });
+        if (!isCurrent || generation !== requestGeneration) {
+          return;
         }
+        logConfluenceStage('load-failed', environmentType);
+        setConfluenceState({
+          status: 'error',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'An unexpected error occurred while searching Confluence.',
+        });
       }
     };
 
@@ -137,6 +187,7 @@ const App = () => {
       issueKey,
       siteUrl,
       accountId,
+      environmentType,
       requestGeneration
     ) => {
       try {
@@ -180,6 +231,7 @@ const App = () => {
             issue,
             siteUrl,
             accountId,
+            environmentType,
             requestGeneration
           );
         }
@@ -266,6 +318,10 @@ const App = () => {
         if (!isCurrent) {
           return;
         }
+        if (!startupLogged) {
+          logPanelStartup(context.environmentType);
+          startupLogged = true;
+        }
 
         if (typeof issueKey !== 'string' || !issueKey.trim()) {
           if (activeIssueKey !== null || !contextLoadStarted) {
@@ -303,6 +359,7 @@ const App = () => {
             normalizedIssueKey,
             context.siteUrl,
             context.accountId,
+            context.environmentType,
             requestGeneration
           ),
           loadComments(normalizedIssueKey, requestGeneration),

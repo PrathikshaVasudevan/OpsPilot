@@ -1,15 +1,27 @@
 import { requestConfluence } from '@forge/bridge';
+import { deduplicateTermCombinations } from './confluence-ranking';
+import { logConfluenceStage } from './confluence-diagnostics';
+import {
+  MIN_RELEVANCE_SCORE,
+  scoreConfluencePage,
+} from './confluence-relevance';
 
-const MAX_SEARCH_RESULTS = 5;
-const MAX_KEYWORDS = 8;
-const MAX_SOURCE_TEXT_LENGTH = 4000;
+const MAX_DISPLAY_RESULTS = 5;
+const MAX_STRICT_CANDIDATES = 8;
+const MAX_SEARCH_CANDIDATES = 12;
+const MAX_QUERY_TERMS = 12;
+const MAX_QUERY_GROUPS = 8;
 const MAX_PREVIEW_LENGTH = 240;
+const MAX_RANK_TEXT_LENGTH = 16000;
 const inFlightSearches = new Map();
 
 const STOP_WORDS = new Set([
   'a',
   'an',
   'and',
+  'after',
+  'again',
+  'all',
   'are',
   'as',
   'at',
@@ -21,8 +33,11 @@ const STOP_WORDS = new Set([
   'did',
   'do',
   'does',
-  'for',
+  'during',
+  'each',
   'from',
+  'further',
+  'for',
   'had',
   'has',
   'have',
@@ -32,16 +47,32 @@ const STOP_WORDS = new Set([
   'is',
   'it',
   'its',
+  'just',
+  'latest',
+  'most',
+  'new',
+  'not',
+  'now',
+  'only',
   'of',
   'on',
   'or',
+  'our',
+  'over',
+  'per',
+  'same',
   'should',
+  'since',
   'than',
   'that',
   'the',
   'then',
   'this',
   'to',
+  'under',
+  'until',
+  'using',
+  'via',
   'was',
   'were',
   'when',
@@ -50,6 +81,58 @@ const STOP_WORDS = new Set([
   'will',
   'with',
   'would',
+  'yet',
+]);
+
+const LOW_VALUE_TERMS = new Set([
+  'begin',
+  'began',
+  'cause',
+  'caused',
+  'doing',
+  'get',
+  'getting',
+  'go',
+  'going',
+  'happen',
+  'happened',
+  'make',
+  'made',
+  'occur',
+  'occurred',
+  'provide',
+  'provided',
+  'return',
+  'returned',
+  'returning',
+  'run',
+  'running',
+  'start',
+  'started',
+  'starting',
+  'use',
+  'used',
+  'working',
+]);
+
+const TECHNICAL_TERMS = new Set([
+  'api',
+  'deployment',
+  'deploy',
+  'http',
+  'payment',
+  'request',
+  'response',
+  'server',
+  'status',
+]);
+
+const LOW_VALUE_WEIGHTS = new Map([
+  ['service', 0.35],
+  ['error', 0.7],
+  ['errors', 0.7],
+  ['failure', 0.7],
+  ['failures', 0.7],
 ]);
 
 const isRecord = (value) =>
@@ -72,7 +155,7 @@ const getId = (value) => {
   return '';
 };
 
-const extractAdfText = (document, maxLength = MAX_SOURCE_TEXT_LENGTH) => {
+const extractAdfText = (document, maxLength = Number.POSITIVE_INFINITY) => {
   if (!isRecord(document) || document.type !== 'doc' || !Array.isArray(document.content)) {
     return '';
   }
@@ -109,39 +192,202 @@ const extractAdfText = (document, maxLength = MAX_SOURCE_TEXT_LENGTH) => {
   return parts.join('').replace(/\s+/g, ' ').trim();
 };
 
-const extractKeywords = (issue) => {
+const tokenize = (value) =>
+  value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+
+const isUsefulTerm = (term) =>
+  !STOP_WORDS.has(term) &&
+  !LOW_VALUE_TERMS.has(term) &&
+  (term.length > 1 || /^\d{2,}$/.test(term));
+
+const getTermWeight = (term, source) => {
+  let weight = source === 'summary' ? 4 : 2;
+  if (/^\d{2,}$/.test(term) || /\d/.test(term)) {
+    weight += 3;
+  }
+  if (TECHNICAL_TERMS.has(term)) {
+    weight += 1.5;
+  }
+  weight *= LOW_VALUE_WEIGHTS.get(term) || 1;
+  return weight;
+};
+
+const extractIssueSignals = (issue) => {
   const fields = isRecord(issue?.fields) ? issue.fields : {};
   const summary = typeof fields.summary === 'string' ? fields.summary : '';
   const description =
     typeof fields.description === 'string'
       ? fields.description
       : extractAdfText(fields.description);
-  const source = `${summary.slice(0, 800)} ${description}`.slice(
-    0,
-    MAX_SOURCE_TEXT_LENGTH
-  );
-  const tokens = source
-    .normalize('NFKC')
-    .toLowerCase()
-    .match(/[\p{L}\p{N}][\p{L}\p{N}_-]{1,}/gu);
-  const keywords = [];
-  const seen = new Set();
 
-  for (const token of tokens || []) {
-    if (!STOP_WORDS.has(token) && !seen.has(token)) {
-      seen.add(token);
-      keywords.push(token);
-      if (keywords.length === MAX_KEYWORDS) {
-        break;
+  const termMap = new Map();
+  const phraseMap = new Map();
+  const sourceTokens = { summary: tokenize(summary), description: tokenize(description) };
+
+  for (const [source, tokens] of Object.entries(sourceTokens)) {
+    for (const term of tokens) {
+      if (!isUsefulTerm(term)) {
+        continue;
       }
+
+      const current = termMap.get(term) || {
+        term,
+        summary: false,
+        description: false,
+        weight: 0,
+      };
+      if (!current[source]) {
+        current[source] = true;
+        current.weight += getTermWeight(term, source);
+      }
+      termMap.set(term, current);
+    }
+
+    for (let index = 0; index < tokens.length - 1; index += 1) {
+      const first = tokens[index];
+      const second = tokens[index + 1];
+      if (!isUsefulTerm(first) || !isUsefulTerm(second)) {
+        continue;
+      }
+
+      const phrase = `${first} ${second}`;
+      const weight =
+        (source === 'summary' ? 8 : 4) +
+        (/^http \d+$/.test(phrase) ? 5 : 0);
+      const current = phraseMap.get(phrase) || {
+        phrase,
+        terms: [first, second],
+        summary: false,
+        description: false,
+        weight: 0,
+      };
+      if (!current[source]) {
+        current[source] = true;
+        current.weight += weight;
+      }
+      phraseMap.set(phrase, current);
     }
   }
 
-  return keywords;
+  const terms = Array.from(termMap.values()).sort(
+    (left, right) => right.weight - left.weight
+  );
+  const phrases = Array.from(phraseMap.values()).sort(
+    (left, right) => right.weight - left.weight
+  );
+  const summaryTerms = terms.filter((term) => term.summary);
+  const descriptionTerms = terms.filter((term) => term.description);
+  const combinations = [];
+
+  for (const summaryTerm of summaryTerms) {
+    for (const descriptionTerm of descriptionTerms) {
+      if (summaryTerm.term === descriptionTerm.term) {
+        continue;
+      }
+      combinations.push({
+        terms: [summaryTerm.term, descriptionTerm.term],
+        weight: summaryTerm.weight + descriptionTerm.weight,
+      });
+    }
+  }
+
+  const uniqueCombinations = deduplicateTermCombinations(combinations).sort(
+    (left, right) => right.weight - left.weight
+  );
+
+  return {
+    terms,
+    phrases,
+    combinations: uniqueCombinations.slice(0, 4),
+    queryTerms: terms.slice(0, MAX_QUERY_TERMS),
+  };
 };
 
 const escapeCqlValue = (value) =>
   value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+const createTermClause = (term) =>
+  `text ~ "${escapeCqlValue(term)}"`;
+
+const createPhraseClause = (phrase) =>
+  `text ~ "${escapeCqlValue(`"${phrase}"`)}"`;
+
+const deduplicateGroups = (groups) => {
+  const seen = new Set();
+  return groups.filter((group) => {
+    const key = group
+      .map((clause) => `${clause.type}:${clause.value}`)
+      .sort()
+      .join('&');
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+};
+
+const getSearchStages = (signals) => {
+  const strictGroups = [];
+  const summaryPhrases = signals.phrases.filter((phrase) => phrase.summary);
+  const errorPhrase = signals.phrases.find((phrase) =>
+    /^http \d{2,}$/.test(phrase.phrase)
+  );
+  const domainPhrase = summaryPhrases.find(
+    (phrase) => phrase.phrase !== errorPhrase?.phrase
+  );
+
+  if (domainPhrase && errorPhrase) {
+    strictGroups.push([
+      { type: 'phrase', value: domainPhrase.phrase },
+      { type: 'phrase', value: errorPhrase.phrase },
+    ]);
+  }
+
+  strictGroups.push(
+    ...signals.phrases.slice(0, MAX_QUERY_GROUPS).map((phrase) => [
+      { type: 'phrase', value: phrase.phrase },
+    ])
+  );
+  strictGroups.push(
+    ...signals.combinations.map((combination) =>
+      combination.terms.map((term) => ({ type: 'term', value: term }))
+    )
+  );
+
+  const broadGroups = [
+    ...signals.phrases.map((phrase) =>
+      phrase.terms.map((term) => ({ type: 'term', value: term }))
+    ),
+    ...signals.combinations.map((combination) =>
+      combination.terms.map((term) => ({ type: 'term', value: term }))
+    ),
+  ];
+
+  if (!broadGroups.length && signals.queryTerms.length) {
+    broadGroups.push([
+      { type: 'term', value: signals.queryTerms[0].term },
+    ]);
+  }
+
+  return {
+    strictGroups: deduplicateGroups(strictGroups).slice(0, MAX_QUERY_GROUPS),
+    broadGroups: deduplicateGroups(broadGroups).slice(0, MAX_QUERY_GROUPS),
+  };
+};
+
+const buildCqlQuery = (groups) => {
+  const groupClauses = groups.map((group) =>
+    `(${group
+      .map((clause) =>
+        clause.type === 'phrase'
+          ? createPhraseClause(clause.value)
+          : createTermClause(clause.value)
+      )
+      .join(' AND ')})`
+  );
+  return `type = page AND (${groupClauses.join(' OR ')})`;
+};
 
 const normalizeSearchResult = (result, siteUrl) => {
   if (!isRecord(result)) {
@@ -295,14 +541,15 @@ const fetchPageContext = async (candidate, siteUrl) => {
   }
 };
 
-const searchConfluencePages = async (keywords, siteUrl) => {
-  const clauses = keywords.map(
-    (keyword) => `text ~ "${escapeCqlValue(keyword)}"`
-  );
-  const cql = `type = page AND (${clauses.join(' OR ')})`;
+const searchConfluenceCandidates = async (groups, limit, siteUrl) => {
+  if (!groups.length || limit <= 0) {
+    return [];
+  }
+
+  const cql = buildCqlQuery(groups);
   const query = new URLSearchParams({
     cql,
-    limit: String(MAX_SEARCH_RESULTS),
+    limit: String(limit),
   });
   const response = await requestConfluence(
     `/wiki/rest/api/search?${query.toString()}`,
@@ -326,22 +573,129 @@ const searchConfluencePages = async (keywords, siteUrl) => {
     }
   }
 
-  const candidates = Array.from(candidatesById.values()).slice(
-    0,
-    MAX_SEARCH_RESULTS
-  );
-  const pages = await Promise.all(
-    candidates.map((candidate) => fetchPageContext(candidate, siteUrl))
-  );
-
-  return { keywords, pages };
+  return Array.from(candidatesById.values()).slice(0, limit);
 };
 
-export const loadConfluenceContext = (issue, siteUrl, accountId) => {
-  const keywords = extractKeywords(issue);
-  if (!keywords.length) {
-    return Promise.resolve({ keywords, pages: [] });
+const rankPages = (pages, signals) =>
+  pages
+    .map((page) =>
+      scoreConfluencePage(
+        page,
+        signals,
+        page.adfDocument
+          ? extractAdfText(page.adfDocument, MAX_RANK_TEXT_LENGTH)
+          : ''
+      )
+    )
+    .sort((left, right) => right.score - left.score);
+
+const searchConfluencePages = async (signals, siteUrl) => {
+  const { strictGroups, broadGroups } = getSearchStages(signals);
+  const candidatesById = new Map();
+  const pagesById = new Map();
+  let strictCandidateCount = 0;
+  let expandedCandidateCount = 0;
+
+  if (strictGroups.length) {
+    const strictCandidates = await searchConfluenceCandidates(
+      strictGroups,
+      MAX_STRICT_CANDIDATES,
+      siteUrl
+    );
+    strictCandidateCount = strictCandidates.length;
+    for (const candidate of strictCandidates) {
+      candidatesById.set(candidate.id, candidate);
+    }
+
+    const strictPages = await Promise.all(
+      strictCandidates.map((candidate) =>
+        fetchPageContext(candidate, siteUrl)
+      )
+    );
+    for (const page of strictPages) {
+      pagesById.set(page.id, page);
+    }
   }
+
+  let rankedPages = rankPages(Array.from(pagesById.values()), signals);
+  const relevantCount = rankedPages.filter((result) => result.accepted).length;
+  const remainingCapacity = MAX_SEARCH_CANDIDATES - candidatesById.size;
+
+  if (
+    relevantCount < MAX_DISPLAY_RESULTS &&
+    remainingCapacity > 0 &&
+    broadGroups.length
+  ) {
+    const broadCandidates = await searchConfluenceCandidates(
+      broadGroups,
+      remainingCapacity,
+      siteUrl
+    );
+    const newCandidates = broadCandidates.filter(
+      (candidate) => !candidatesById.has(candidate.id)
+    );
+    expandedCandidateCount = newCandidates.length;
+
+    for (const candidate of newCandidates) {
+      candidatesById.set(candidate.id, candidate);
+    }
+
+    const broadPages = await Promise.all(
+      newCandidates.map((candidate) =>
+        fetchPageContext(candidate, siteUrl)
+      )
+    );
+    for (const page of broadPages) {
+      pagesById.set(page.id, page);
+    }
+
+    rankedPages = rankPages(Array.from(pagesById.values()), signals);
+  }
+
+  const selectedPages = rankedPages
+    .filter((result) => result.accepted)
+    .slice(0, MAX_DISPLAY_RESULTS)
+    .map((result) => result.page);
+
+  return {
+    keywords: signals.terms.map((signal) => signal.term),
+    pages: selectedPages,
+    diagnostics: {
+      minimumScore: MIN_RELEVANCE_SCORE,
+      candidateLimit: MAX_SEARCH_CANDIDATES,
+      strictCandidateCount,
+      expandedCandidateCount,
+      candidates: rankedPages.map(({ page }) => ({
+        title: page.title,
+        ...page.relevance,
+      })),
+    },
+  };
+};
+
+export const loadConfluenceContext = async (
+  issue,
+  siteUrl,
+  accountId,
+  environmentType
+) => {
+  const signals = extractIssueSignals(issue);
+  if (!signals.terms.length) {
+    logConfluenceStage('search-skipped-no-terms', environmentType);
+    return {
+      keywords: [],
+      pages: [],
+      diagnostics: {
+        minimumScore: MIN_RELEVANCE_SCORE,
+        candidateLimit: MAX_SEARCH_CANDIDATES,
+        strictCandidateCount: 0,
+        expandedCandidateCount: 0,
+        candidates: [],
+      },
+    };
+  }
+
+  logConfluenceStage('search-started', environmentType);
 
   const issueKey =
     typeof issue?.key === 'string' && issue.key.trim()
@@ -352,32 +706,37 @@ export const loadConfluenceContext = (issue, siteUrl, accountId) => {
       ? accountId.trim()
       : '';
 
-  // Do not share a request between unknown users. When a Forge context does
-  // provide a stable account ID, deduplicate only for the same issue/site.
+  let request;
   if (!issueKey || !userIdentity) {
-    return searchConfluencePages(keywords, siteUrl);
-  }
+    request = searchConfluencePages(signals, siteUrl);
+  } else {
+    const requestKey = JSON.stringify([
+      siteUrl,
+      userIdentity,
+      issueKey,
+      signals.terms.map(({ term, weight }) => [term, weight]),
+      signals.phrases.map(({ phrase, weight }) => [phrase, weight]),
+      signals.combinations.map(({ terms }) => terms),
+    ]);
+    const existingRequest = inFlightSearches.get(requestKey);
+    if (existingRequest) {
+      logConfluenceStage('in-flight-request-reused', environmentType);
+      request = existingRequest;
+    } else {
+      request = searchConfluencePages(signals, siteUrl);
+      inFlightSearches.set(requestKey, request);
 
-  const requestKey = JSON.stringify([
-    siteUrl,
-    userIdentity,
-    issueKey,
-    keywords,
-  ]);
-  const existingRequest = inFlightSearches.get(requestKey);
-  if (existingRequest) {
-    return existingRequest;
-  }
-
-  const request = searchConfluencePages(keywords, siteUrl);
-  inFlightSearches.set(requestKey, request);
-
-  const removeRequest = () => {
-    if (inFlightSearches.get(requestKey) === request) {
-      inFlightSearches.delete(requestKey);
+      const removeRequest = () => {
+        if (inFlightSearches.get(requestKey) === request) {
+          inFlightSearches.delete(requestKey);
+        }
+      };
+      request.then(removeRequest, removeRequest);
     }
-  };
-  request.then(removeRequest, removeRequest);
+  }
 
-  return request;
+  const result = await request;
+  logConfluenceStage('search-completed', environmentType);
+  logConfluenceStage('candidate-scoring-completed', environmentType);
+  return result;
 };
