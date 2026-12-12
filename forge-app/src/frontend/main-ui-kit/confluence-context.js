@@ -1,10 +1,9 @@
-import { requestConfluence } from '@forge/bridge';
-import { deduplicateTermCombinations } from './confluence-ranking';
-import { logConfluenceStage } from './confluence-diagnostics';
+import { deduplicateTermCombinations } from './confluence-ranking.js';
+import { logConfluenceStage } from './confluence-diagnostics.js';
 import {
   MIN_RELEVANCE_SCORE,
   scoreConfluencePage,
-} from './confluence-relevance';
+} from './confluence-relevance.js';
 
 const MAX_DISPLAY_RESULTS = 5;
 const MAX_STRICT_CANDIDATES = 8;
@@ -155,7 +154,7 @@ const getId = (value) => {
   return '';
 };
 
-const extractAdfText = (document, maxLength = Number.POSITIVE_INFINITY) => {
+export const extractAdfText = (document, maxLength = Number.POSITIVE_INFINITY) => {
   if (!isRecord(document) || document.type !== 'doc' || !Array.isArray(document.content)) {
     return '';
   }
@@ -486,7 +485,7 @@ const getPageUrl = (candidate, links, siteUrl) => {
   return null;
 };
 
-const fetchPageContext = async (candidate, siteUrl) => {
+const fetchPageContext = async (candidate, siteUrl, requestConfluence) => {
   try {
     const response = await requestConfluence(
       `/wiki/api/v2/pages/${encodeURIComponent(candidate.id)}?body-format=atlas_doc_format`,
@@ -541,7 +540,12 @@ const fetchPageContext = async (candidate, siteUrl) => {
   }
 };
 
-const searchConfluenceCandidates = async (groups, limit, siteUrl) => {
+const searchConfluenceCandidates = async (
+  groups,
+  limit,
+  siteUrl,
+  requestConfluence
+) => {
   if (!groups.length || limit <= 0) {
     return [];
   }
@@ -589,7 +593,11 @@ const rankPages = (pages, signals) =>
     )
     .sort((left, right) => right.score - left.score);
 
-const searchConfluencePages = async (signals, siteUrl) => {
+const searchConfluencePages = async (
+  signals,
+  siteUrl,
+  requestConfluence
+) => {
   const { strictGroups, broadGroups } = getSearchStages(signals);
   const candidatesById = new Map();
   const pagesById = new Map();
@@ -600,7 +608,8 @@ const searchConfluencePages = async (signals, siteUrl) => {
     const strictCandidates = await searchConfluenceCandidates(
       strictGroups,
       MAX_STRICT_CANDIDATES,
-      siteUrl
+      siteUrl,
+      requestConfluence
     );
     strictCandidateCount = strictCandidates.length;
     for (const candidate of strictCandidates) {
@@ -609,7 +618,7 @@ const searchConfluencePages = async (signals, siteUrl) => {
 
     const strictPages = await Promise.all(
       strictCandidates.map((candidate) =>
-        fetchPageContext(candidate, siteUrl)
+        fetchPageContext(candidate, siteUrl, requestConfluence)
       )
     );
     for (const page of strictPages) {
@@ -629,7 +638,8 @@ const searchConfluencePages = async (signals, siteUrl) => {
     const broadCandidates = await searchConfluenceCandidates(
       broadGroups,
       remainingCapacity,
-      siteUrl
+      siteUrl,
+      requestConfluence
     );
     const newCandidates = broadCandidates.filter(
       (candidate) => !candidatesById.has(candidate.id)
@@ -642,7 +652,7 @@ const searchConfluencePages = async (signals, siteUrl) => {
 
     const broadPages = await Promise.all(
       newCandidates.map((candidate) =>
-        fetchPageContext(candidate, siteUrl)
+        fetchPageContext(candidate, siteUrl, requestConfluence)
       )
     );
     for (const page of broadPages) {
@@ -677,7 +687,8 @@ export const loadConfluenceContext = async (
   issue,
   siteUrl,
   accountId,
-  environmentType
+  environmentType,
+  requestConfluence
 ) => {
   const signals = extractIssueSignals(issue);
   if (!signals.terms.length) {
@@ -708,7 +719,7 @@ export const loadConfluenceContext = async (
 
   let request;
   if (!issueKey || !userIdentity) {
-    request = searchConfluencePages(signals, siteUrl);
+    request = searchConfluencePages(signals, siteUrl, requestConfluence);
   } else {
     const requestKey = JSON.stringify([
       siteUrl,
@@ -723,7 +734,7 @@ export const loadConfluenceContext = async (
       logConfluenceStage('in-flight-request-reused', environmentType);
       request = existingRequest;
     } else {
-      request = searchConfluencePages(signals, siteUrl);
+      request = searchConfluencePages(signals, siteUrl, requestConfluence);
       inFlightSearches.set(requestKey, request);
 
       const removeRequest = () => {

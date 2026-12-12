@@ -12,13 +12,14 @@ import ForgeReconciler, {
   Stack,
   Text,
 } from '@forge/react';
-import { requestJira, view } from '@forge/bridge';
+import { requestConfluence, requestJira, view } from '@forge/bridge';
 import { loadConfluenceContext } from './confluence-context';
 import {
   getSafeConfluenceDiagnostics,
   isDevelopmentForgeEnvironment,
   logConfluenceStage,
 } from './confluence-diagnostics';
+import { buildIncidentInvestigation } from './incident-investigation';
 
 const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -34,7 +35,52 @@ const hasAdfContent = (value) =>
   Array.isArray(value.content) &&
   value.content.length > 0;
 
-const getRelatedIssues = (issueLinks) => {
+const getIssueBrowseUrl = (issue, siteUrl) => {
+  const explicitUrl =
+    getOptionalText(issue, 'browseUrl', '') ||
+    getOptionalText(issue, 'url', '');
+  if (
+    explicitUrl &&
+    !/\/rest\/api\/(?:2|3)\/issue\/[^/?]+(?:\?|$)/i.test(explicitUrl)
+  ) {
+    try {
+      const explicit = new URL(explicitUrl);
+      const siteOrigin = siteUrl ? new URL(siteUrl).origin : '';
+      if (
+        !siteOrigin ||
+        explicit.origin === siteOrigin ||
+        explicit.origin === 'https://api.atlassian.com'
+      ) {
+        return siteOrigin && explicit.origin === 'https://api.atlassian.com'
+          ? `${siteOrigin}/browse/${encodeURIComponent(issueKey)}`
+          : explicitUrl;
+      }
+    } catch {
+      return '';
+    }
+  }
+
+  const selfUrl = getOptionalText(issue, 'self', '');
+  const issueKey = getOptionalText(issue, 'key', '');
+  const candidates = [siteUrl, selfUrl];
+
+  for (const candidate of candidates) {
+    if (!candidate || !issueKey) {
+      continue;
+    }
+
+    try {
+      const url = new URL(candidate);
+      return `${url.origin}/browse/${encodeURIComponent(issueKey)}`;
+    } catch {
+      // Continue to the next trusted site URL.
+    }
+  }
+
+  return '';
+};
+
+const getRelatedIssues = (issueLinks, siteUrl) => {
   if (!Array.isArray(issueLinks)) {
     return [];
   }
@@ -71,6 +117,7 @@ const getRelatedIssues = (issueLinks) => {
             direction,
             getOptionalText(type, 'name', 'Related to')
           ),
+          url: getIssueBrowseUrl(linkedIssue, siteUrl),
         },
       ];
     });
@@ -133,7 +180,8 @@ const App = () => {
           issue,
           siteUrl,
           accountId,
-          environmentType
+          environmentType,
+          requestConfluence
         );
         if (!isCurrent || generation !== requestGeneration) {
           return;
@@ -220,8 +268,8 @@ const App = () => {
         }
 
         if (isCurrent && generation === requestGeneration) {
-          setIssueState({ status: 'success', issue });
-          const issues = getRelatedIssues(issue.fields.issuelinks);
+          setIssueState({ status: 'success', issue, siteUrl });
+          const issues = getRelatedIssues(issue.fields.issuelinks, siteUrl);
           setRelatedState(
             issues.length
               ? { status: 'success', issues }
@@ -570,11 +618,22 @@ const App = () => {
         {relatedState.issues.map((relatedIssue) => (
           <Box key={relatedIssue.id}>
             <Inline space="space.100" shouldWrap>
-              <Heading size="xsmall">{relatedIssue.key}</Heading>
+              <Heading size="xsmall">
+                {relatedIssue.url ? (
+                  <Link href={relatedIssue.url} openNewTab>
+                    {relatedIssue.key}
+                  </Link>
+                ) : (
+                  relatedIssue.key
+                )}
+              </Heading>
               <Lozenge>{relatedIssue.relationship}</Lozenge>
             </Inline>
             <Text>{relatedIssue.summary}</Text>
             <Text>Status: {relatedIssue.status}</Text>
+            {!relatedIssue.url && (
+              <Text>Related issue link unavailable.</Text>
+            )}
           </Box>
         ))}
       </Stack>
@@ -627,6 +686,163 @@ const App = () => {
     );
   };
 
+  const renderInvestigationState = () => {
+    if (issueState.status === 'loading') {
+      return (
+        <Inline space="space.100" alignBlock="center">
+          <Spinner />
+          <Text>Preparing incident investigation...</Text>
+        </Inline>
+      );
+    }
+
+    if (issueState.status === 'empty') {
+      return <Text>Open a Jira issue to start an investigation.</Text>;
+    }
+
+    if (issueState.status === 'error') {
+      return (
+        <SectionMessage appearance="error" title="Investigation unavailable">
+          <Text>Incident evidence could not be loaded from Jira.</Text>
+        </SectionMessage>
+      );
+    }
+
+    if (
+      commentsState.status === 'loading' ||
+      confluenceState.status === 'loading'
+    ) {
+      return (
+        <Inline space="space.100" alignBlock="center">
+          <Spinner />
+          <Text>Combining Jira and Confluence evidence...</Text>
+        </Inline>
+      );
+    }
+
+    const investigation = buildIncidentInvestigation({
+      issue: issueState.issue,
+      comments:
+        commentsState.status === 'success' ? commentsState.comments : [],
+      linkedIssues:
+        relatedState.status === 'success' ? relatedState.issues : [],
+      confluencePages:
+        confluenceState.status === 'success' ? confluenceState.pages : [],
+      siteUrl: issueState.siteUrl,
+    });
+    const partialEvidence =
+      commentsState.status === 'error' ||
+      confluenceState.status === 'error' ||
+      relatedState.status === 'error';
+
+    return (
+      <Stack space="space.200">
+        {partialEvidence && (
+          <SectionMessage appearance="info" title="Partial incident evidence">
+            <Text>
+              Some evidence could not be loaded. The investigation below uses
+              only the evidence that was retrieved.
+            </Text>
+          </SectionMessage>
+        )}
+
+        <Box>
+          <Heading size="small">Incident overview</Heading>
+          <Stack space="space.100">
+            <Text>{investigation.incident.summary || 'No issue summary available.'}</Text>
+            <Text>
+              Affected service: {investigation.incident.affectedService || 'Unknown'}
+            </Text>
+            <Text>
+              Error codes: {investigation.incident.errorCodes.join(', ') || 'None returned'}
+            </Text>
+            <Text>
+              Symptoms: {investigation.incident.symptoms.join(', ') || 'None returned'}
+            </Text>
+            <Text>
+              Deployment clues:{' '}
+              {investigation.incident.deploymentClues.join(', ') || 'None returned'}
+            </Text>
+          </Stack>
+        </Box>
+
+        <Box>
+          <Heading size="small">Evidence-supported hypotheses</Heading>
+          {investigation.hypotheses.length ? (
+            <Stack space="space.200">
+              {investigation.hypotheses.map((hypothesis) => (
+                <Box key={hypothesis.title}>
+                  <Inline space="space.100" shouldWrap>
+                    <Heading size="xsmall">{hypothesis.title}</Heading>
+                    <Lozenge>{hypothesis.confidence}</Lozenge>
+                  </Inline>
+                  <Text>{hypothesis.explanation}</Text>
+                  <Text>Confidence rationale: {hypothesis.confidenceReason}</Text>
+                  <Text>
+                    Supporting source IDs:{' '}
+                    {hypothesis.supportingEvidence.join(', ') || 'None'}
+                  </Text>
+                  <Text>
+                    Missing evidence:{' '}
+                    {hypothesis.contradictingOrMissingEvidence.join(' ') ||
+                      'None returned'}
+                  </Text>
+                  <Text>
+                    Confirm or reject by: {hypothesis.confirmationSteps.join(' ')}
+                  </Text>
+                </Box>
+              ))}
+            </Stack>
+          ) : (
+            <Text>
+              No supported hypotheses were generated. The available evidence is
+              insufficient.
+            </Text>
+          )}
+        </Box>
+
+        <Box>
+          <Heading size="small">Investigation checklist</Heading>
+          <Stack space="space.100">
+            {investigation.checklist.map((step, index) => (
+              <Text key={`${index}-${step}`}>
+                {index + 1}. {step}
+              </Text>
+            ))}
+          </Stack>
+        </Box>
+
+        <Box>
+          <Heading size="small">Evidence and sources</Heading>
+          {investigation.evidence.sources.length ? (
+            <Stack space="space.100">
+              {investigation.evidence.sources.map((source) => (
+                <Box key={source.id}>
+                  <Text>
+                    {source.id}: {source.title}
+                  </Text>
+                  {source.url ? (
+                    <Link href={source.url} openNewTab>
+                      Open source
+                    </Link>
+                  ) : (
+                    <Text>Source link unavailable.</Text>
+                  )}
+                  <Text>{source.excerpt}</Text>
+                </Box>
+              ))}
+            </Stack>
+          ) : (
+            <Text>No source references were retrieved.</Text>
+          )}
+          <Text>
+            Unknowns: {investigation.evidence.unknowns.join(' ')}
+          </Text>
+        </Box>
+      </Stack>
+    );
+  };
+
   return (
     <Stack space="space.200">
       <Box>
@@ -645,6 +861,10 @@ const App = () => {
       <Box>
         <Heading size="small">Confluence</Heading>
         {renderConfluenceState()}
+      </Box>
+      <Box>
+        <Heading size="small">Incident Investigation</Heading>
+        {renderInvestigationState()}
       </Box>
     </Stack>
   );

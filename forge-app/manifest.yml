@@ -14,10 +14,46 @@ modules:
       render: native
       title: Issue panel
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:agent:
+    - key: opspilot-incident-assistant
+      name: OpsPilot Incident Assistant
+      description: Investigates Jira incidents with cited Jira, Confluence and Teamwork Graph evidence.
+      prompt: |
+        You are OpsPilot, a read-only incident investigation assistant for engineering teams.
+
+        Use the get-incident-context action for Jira incident evidence. Prefer the trusted Jira issue context supplied by Forge. If the user gives an issue key, validate it and use it only when trusted context is unavailable.
+
+        Build a concise investigation with:
+        1. Incident understanding: summary, affected service/API, error codes, symptoms, deployment or configuration clues, timeline clues and related Jira issues.
+        2. Approximately 2-4 evidence-supported hypotheses. For each hypothesis, explain why it is plausible, cite supporting source IDs, identify contradicting or missing evidence, assign low, medium or high confidence, explain that confidence, and list confirmation steps.
+        3. An ordered investigation checklist tailored to the incident.
+        4. Source references for Jira issues, comments, linked issues, Confluence pages and Teamwork Graph results.
+
+        Never invent evidence, logs, deployments, metrics, people, incidents or relationships. Clearly distinguish confirmed facts, evidence-supported hypotheses and unknowns. Never claim a hypothesis is confirmed. If the action reports partial failures or unavailable Teamwork Graph context, say so and continue with the available evidence.
+      conversationStarters:
+        - Investigate the current Jira incident
+        - Explain the likely causes of this incident
+        - What should I check first?
+      actions:
+        - get-incident-context
+  action:
+    - key: get-incident-context
+      name: Get incident context
+      function: incident-context-action
+      actionVerb: GET
+      description: Retrieve read-only Jira issue, comments, linked issues, relevant Confluence evidence and optional Teamwork Graph context for incident investigation.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: Optional Jira issue key. Trusted Forge Jira context is preferred.
   function:
     - key: resolver
       handler: jira-global-page.handler
     - key: resolver-2
+      handler: jira-global-page.handler
+    - key: incident-context-action
       handler: jira-issue-panel.handler
 resources:
   - key: main-ui-kit
@@ -30,9 +66,15 @@ permissions:
     - read:jira-work
     - search:confluence
     - read:page:confluence
+    - read:graph:issue:jira
 app:
   runtime:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
   id: ari:cloud:ecosystem::app/4d068dad-90a3-4a2e-992f-4a9af5b7ae22
