@@ -1,229 +1,217 @@
 # OpsPilot
 
-**Evidence-backed incident investigation for Jira, Confluence and Rovo**
+**AI-assisted incident investigation inside Jira and Rovo**
 
-OpsPilot is an Atlassian Forge application that helps engineering teams investigate Jira incidents without turning a generic chatbot into the source of truth. It retrieves Jira issue context, recent comments, linked issues and relevant Confluence runbooks, then presents evidence-backed hypotheses, uncertainty, investigation steps and source references through a Rovo Agent and a Jira issue panel.
+OpsPilot is an Atlassian Forge application that helps engineering teams investigate Jira incidents with structured, evidence-backed context. It reads Jira issue fields, comments, linked issues and relevant Confluence runbooks, then presents confirmed facts, root-cause hypotheses, confidence levels, missing evidence and a recommended investigation checklist.
 
-## Project status
-
-OpsPilot is implemented for Atlassian Codegeist 2026 as a working development application.
-
-The verified development snapshot includes:
-
-- Jira issue panel with incident overview, comments, related issues, Confluence evidence and investigation output
-- Rovo Agent named **OpsPilot Incident Assistant**
-- Read-only `get-incident-context` Rovo action
-- Evidence-backed hypotheses with low/medium confidence and missing-evidence explanations
-- Relevant Confluence runbook retrieval and rejection of unrelated pages
-- Verified Jira, comment, linked-issue and Confluence source links
-- Optional Teamwork Graph boundary with graceful fallback
-
-The latest verified development deployment was **5.8.0**. The current verification run completed:
-
-- `npm test`: 28 tests passed
-- `npx --yes @forge/cli@16.1.0 lint`: no issues
-- `git diff --check`: passed
+OpsPilot is read-only: it does not modify Jira issues, add comments, create tasks or execute remediation.
 
 ## Problem statement
 
-Incident investigation often requires engineers to manually connect Jira descriptions, comments, linked issues, deployment clues, runbooks and historical documentation. This is slow, easy to miss, and risky when a possible explanation is presented as a confirmed root cause.
+Incident investigation often means manually correlating issue descriptions, comments, recent deployments, service errors, linked work and operational runbooks. Engineers can spend significant time gathering context before they can start meaningful diagnosis.
 
-OpsPilot focuses on a narrower, safer workflow:
+The more serious risk is overconfidence: a generic AI response may present an unverified explanation as a known root cause. OpsPilot is designed around a narrower, safer investigation workflow:
 
-1. Collect only the available incident evidence.
-2. Separate confirmed facts from hypotheses and unknowns.
-3. Cite the Jira or Confluence source behind each claim.
-4. Recommend practical checks without claiming that a root cause has been proven.
+1. Retrieve available evidence from Atlassian products.
+2. Separate confirmed facts from hypotheses.
+3. Cite Jira and Confluence sources.
+4. State missing evidence explicitly.
+5. Recommend checks that a human engineer can perform.
 
-## Target users
+## What OpsPilot does
 
-- Software engineers investigating Jira incidents
-- On-call engineers looking for relevant runbooks and prior context
-- Engineering teams that want a transparent, evidence-linked investigation workflow
-- Hackathon reviewers evaluating a real Forge and Rovo integration
+OpsPilot provides two Jira experiences:
+
+- A **Jira issue panel** that automatically reads the issue currently being viewed and builds an investigation summary.
+- A **Rovo Agent** that uses a read-only Forge action to retrieve incident context and answer investigation questions.
+
+The implementation supports HTTP 500/5xx deployment hypotheses and HTTP 401 authentication/configuration hypotheses. If evidence is insufficient, it returns no unsupported hypothesis and instead describes unknowns and a general investigation checklist.
 
 ## Key features
 
+| Feature | Implemented behavior |
+|---|---|
+| Jira issue context | Reads summary, description, status, priority, assignee, reporter and issue links. |
+| Recent comments | Retrieves up to 10 comments and renders them in the issue panel. |
+| Linked issue context | Retrieves up to 5 linked issues, preserves relationship direction and displays a verified Jira link. |
+| Confluence runbooks | Searches incident-specific terms, retrieves page bodies in ADF format and ranks relevant runbooks. |
+| Evidence-backed hypotheses | Generates limited hypotheses only when the incident text contains supporting HTTP, deployment or authentication clues. |
+| Confidence and uncertainty | Uses low or medium confidence, explains the confidence rationale and lists missing evidence. |
+| Investigation checklist | Produces an ordered, incident-specific checklist for confirming or rejecting a hypothesis. |
+| Source references | Provides source IDs for Jira issues, comments and accepted Confluence pages. |
+| Rovo integration | Includes the `OpsPilot Incident Assistant` agent and `get-incident-context` action. |
+| Safe failure handling | Preserves successfully retrieved evidence and reports partial Jira, Confluence or optional Graph failures. |
+
 ### Jira issue panel
 
-The Jira issue panel retrieves and displays:
+The issue panel shows:
 
-- Issue summary, description, status, priority, assignee and reporter
-- Up to 10 recent comments
-- Linked Jira issues with relationship type
-- Relevant Confluence pages
-- Incident overview
+- Issue summary, status, priority and people
+- Jira description and up to 10 recent comments
+- Related issues and relationship types
+- Accepted Confluence runbooks
+- A structured incident overview
+- Hypotheses, confidence rationale, missing evidence and confirmation steps
+- Source IDs and source links
+
+It includes loading, empty, partial-evidence and error states.
+
+### Atlassian Rovo Agent
+
+The manifest declares **OpsPilot Incident Assistant** with conversation starters for incident investigation. The agent prompt requires:
+
+- A concise incident understanding
 - Evidence-supported hypotheses
-- Confidence and missing-evidence explanations
-- Ordered investigation checklist
-- Source IDs and links
+- Missing evidence and confidence explanations
+- A tailored investigation checklist
+- Source references
+- Explicit disclosure when context is unavailable or partial
 
-The panel uses separate loading, empty, partial-data and error states. Linked issues are displayed as relationships and are not automatically treated as evidence for a hypothesis.
+The agent must not invent evidence or claim that a hypothesis is confirmed.
+
+### Read-only `get-incident-context` action
+
+The Rovo action accepts an optional Jira issue key, but prefers trusted Forge context and normalizes issue keys before use. It returns:
+
+- Incident summary and extracted clues
+- Recent comments and linked issues
+- Relevant Confluence pages
+- Confirmed facts and unknowns
+- Hypotheses and investigation checklist
+- Source references
+- Partial-failure details
+- Optional Teamwork Graph status
+
+The action does not accept model-supplied account data for authorization and uses the current Forge user context for Atlassian API calls.
+
+### Confluence runbook retrieval
+
+OpsPilot derives search signals from the Jira summary and description. It creates bounded CQL searches, retrieves candidate page bodies and applies a relevance ranking based on incident-domain terms, HTTP/error codes, technical runbook evidence and substantive troubleshooting steps.
+
+Generic API or operational language alone is not sufficient. The ranking also rejects unrelated HR, payroll and stock content.
+
+## How it works
+
+```mermaid
+flowchart LR
+    U[Developer] --> JP[Jira issue panel]
+    U --> RV[Rovo Agent]
+
+    JP --> FH[Forge functions and resolvers]
+    RV --> AC[get-incident-context action]
+    AC --> FH
+
+    FH --> JS[Jira REST API]
+    FH --> CS[Confluence REST API]
+    FH --> TG[Optional Teamwork Graph API]
+
+    JS --> CT[Incident context collection]
+    CS --> RR[Runbook ranking and retrieval]
+    TG --> GF[Graph availability and relevance filter]
+
+    CT --> IB[Incident investigation builder]
+    RR --> IB
+    GF --> IB
+
+    IB --> UI[Structured Jira panel output]
+    IB --> RO[Rovo response with source IDs]
+
+    UI --> H[Human review]
+    RO --> H
+```
+
+### Investigation workflow
+
+1. **Open incident context** - A developer opens a Jira issue or asks the Rovo Agent to investigate it.
+2. **Retrieve Jira evidence** - OpsPilot reads issue fields, up to 10 comments and related issue links.
+3. **Retrieve linked issues** - Linked issue relationships are displayed as context, not automatically promoted to hypothesis evidence.
+4. **Search Confluence** - Incident terms drive strict and broader CQL searches.
+5. **Retrieve and rank runbooks** - Page bodies are fetched and evaluated before accepted results are returned.
+6. **Build structured analysis** - The local investigation builder extracts service, HTTP codes, symptoms and deployment or authentication clues.
+7. **Generate hypotheses** - Only supported patterns generate hypotheses. Confidence and missing evidence are explicit.
+8. **Preserve uncertainty** - Failed or unavailable evidence is reported as a partial failure where possible.
+9. **Leave action to humans** - Engineers review evidence and perform checks themselves.
+
+No external LLM service is called by the repository implementation. Rovo supplies the conversational layer for the Agent, while evidence extraction and structured hypothesis generation are implemented locally in the Forge app.
+
+## AI investigation methodology
+
+The implementation follows an evidence-first method:
+
+- **Confirmed facts** come from the issue summary and explicit text such as HTTP status codes.
+- **Hypotheses** are limited patterns rather than unconstrained model guesses.
+- **Supporting evidence** uses source IDs for the Jira issue, comments and accepted Confluence pages.
+- **Confidence** is `low` or `medium` based on the amount and quality of available source evidence.
+- **Missing evidence** is named explicitly, for example deployment diffs, logs, metrics or token-validation details.
+- **Confirmation steps** tell engineers how to check or reject a hypothesis.
+- **Linked issues** are listed separately and are not used as supporting evidence.
+- **Unknowns** remain visible instead of being filled with assumptions.
+
+The Jira issue panel and Rovo action are intended to guide investigation; they do not prove a root cause.
+
+## Technology stack
+
+| Layer | Technology | Rationale |
+|---|---|---|
+| Application platform | Atlassian Forge | Runs inside the Atlassian cloud and provides product API authorization and trusted product context. |
+| Runtime | Node.js 24.x, ARM64 | Defined by the current Forge manifest. |
+| Frontend | React 18 with `@forge/react` UI Kit | Uses native Forge UI components and Jira view context. |
+| Backend | Forge resolvers and functions | Connects Jira views and Rovo actions to Atlassian APIs. |
+| Jira | Jira REST API v3 | Retrieves issue fields, comments and issue links. |
+| Documentation | Confluence REST API v1/v2 paths | Searches pages and retrieves Atlas Document Format bodies. |
+| Rovo | Rovo Agent and Forge action | Provides a conversational interface with an explicit read-only evidence action. |
+| Testing | Node.js built-in test runner | Keeps tests dependency-light and focused on deterministic investigation behavior. |
+
+The repository does not include TypeScript or a separate frontend build toolchain.
+
+## Atlassian integration details
+
+### Jira issue panel
+
+Manifest module: `jira:issuePanel`
+
+- Key: `jira-issue-panel`
+- Forge resource: `main-ui-kit/entry-2`
+- Resolver: `jira-issue-panel.js`
+- Frontend: `src/frontend/main-ui-kit/jira-issue-panel.jsx`
+
+The panel uses trusted Jira view context to determine the current issue key.
 
 ### Rovo Agent
 
-The manifest declares **OpsPilot Incident Assistant** with:
+Manifest module: `rovo:agent`
 
-- A read-only incident investigation prompt
-- Conversation starters for incident investigation
-- The `get-incident-context` action
-- Explicit instructions not to invent evidence or confirm an unverified root cause
+- Name: `OpsPilot Incident Assistant`
+- Key: `opspilot-incident-assistant`
+- Action: `get-incident-context`
 
-The Rovo action accepts an optional Jira issue key, but prefers trusted Forge Jira context. It validates and normalizes issue keys and does not use model-supplied account values for authorization.
+The prompt is explicit that evidence must not be invented and that hypotheses must remain unconfirmed.
 
-### Evidence-backed investigation
+### Read-only action
 
-The investigation builder:
+Manifest module: `action`
 
-- Identifies the affected service/API, HTTP error codes and symptoms
-- Extracts deployment/configuration clues
-- Builds timeline clues from comments
-- Generates approximately 2-4 hypotheses only when the incident text supports them
-- Assigns low or medium confidence based on available evidence quality
-- Identifies missing evidence
-- Produces practical, incident-specific investigation steps
-- Keeps Jira issue, comment, linked issue and Confluence source references separate
+- Name: `Get incident context`
+- Key: `get-incident-context`
+- Optional input: `issueKey`
+- Handler: `incident-context-action`
 
-The current builder supports:
-
-- HTTP 5xx plus deployment/release context
-- HTTP 401 plus authentication/configuration context
-
-It does not claim a root cause is confirmed.
-
-### Confluence relevance
-
-OpsPilot derives incident search signals from Jira summary and description, searches Confluence using bounded CQL queries, retrieves page bodies and applies the existing relevance-ranking logic.
-
-The ranking logic rejects unrelated HR, payroll, stock and generic technical pages. It accepts relevant runbooks only when the page has sufficient incident-domain and operational evidence.
-
-### Source links
-
-Source links are generated from trusted site context:
-
-- Jira issue links use the development/site browse URL
-- Comment links add `focusedCommentId`
-- Linked issue links use the issue key and trusted site origin
-- Confluence links use the retrieved page URL
-
-The application does not construct a browse link from an unverified identifier.
-
-## Investigation workflow
-
-1. A developer opens a Jira issue.
-2. The Jira issue panel retrieves issue details and comments.
-3. Linked issues are collected and displayed separately.
-4. Confluence is searched using incident-specific terms.
-5. Relevant pages are ranked and accepted only when the existing relevance rules are satisfied.
-6. The incident builder creates a structured overview, hypotheses, missing evidence and checklist.
-7. The Rovo Agent invokes `get-incident-context`.
-8. The action returns structured Jira, Confluence and optional Teamwork Graph evidence.
-9. Rovo presents the investigation with source IDs and explicit uncertainty.
-
-If comments, linked issues or Confluence retrieval fail, the action preserves the successful data and reports partial failures.
-
-## Architecture
-
-```text
-Jira issue panel                 Rovo Agent
-        |                              |
-        |                              |
-        +---------- Forge app ---------+
-                       |
-       +---------------+---------------+
-       |                               |
-  Jira REST APIs                 Confluence APIs
-       |                               |
-       +---------------+---------------+
-                       |
-             Incident evidence builder
-                       |
-       Structured overview, hypotheses,
-       checklist, evidence and source IDs
-                       |
-             Rovo natural-language output
-
-Optional:
-  Teamwork Graph curated query -> graceful unavailable fallback
-```
-
-The application is implemented with:
-
-- Atlassian Forge
-- Node.js 24.x runtime
-- JavaScript/JSX
-- `@forge/react` UI Kit components
-- `@forge/bridge`
-- `@forge/api`
-- `@forge/resolver`
-- Node.js built-in test runner
-
-The repository does not use TypeScript, an external LLM service or a separate frontend build system.
-
-## Atlassian integrations
-
-### Jira
-
-The app requests `read:jira-work` and uses Jira REST APIs to retrieve:
-
-- Issue fields
-- Recent comments
-- Issue links
-- Linked issue details
-
-The Jira issue panel is the primary user interface.
+The action prefers trusted Forge Jira context over user-provided issue input.
 
 ### Confluence
 
-The app requests:
+Confluence integration is implemented as optional application compatibility. The manifest requests:
 
 - `search:confluence`
 - `read:page:confluence`
 
-It searches Confluence, retrieves page bodies in Atlas Document Format and applies the existing relevance-ranking module.
+OpsPilot retrieves and ranks runbooks but does not modify Confluence content.
 
-### Rovo
+### Teamwork Graph scope
 
-The manifest declares:
+The manifest includes `read:graph:issue:jira`, and the action contains an optional Graph retrieval boundary using `api.asUser().requestTeamworkGraph(...)`.
 
-- `rovo:agent`
-- `action`
-- A Forge function handler
-
-The Rovo action is read-only and returns compact structured evidence.
-
-### Teamwork Graph
-
-Teamwork Graph is implemented as an optional integration boundary.
-
-The current code:
-
-- Uses `api.asUser().requestTeamworkGraph(...)`
-- Calls the curated `jiraWorkItemHierarchy` query
-- Requests `read:graph:issue:jira`
-- Uses a bounded result limit and timeout
-- Filters graph items for relevance to the incident
-- Returns source identifiers and links when available
-- Falls back gracefully when the API is unavailable
-
-The current evaluation environment does **not** support the required live Teamwork Graph operation. The live site returned:
-
-> `An operation is not implemented: In evaluation not implemented yet`
-
-The error path references `/graphStore/cypherQueryV2`. OpsPilot does not fabricate graph relationships or claim that live Teamwork Graph context was retrieved.
-
-## Manifest and permissions
-
-The current manifest uses:
-
-- Jira as the required application
-- Confluence as the optional application
-- Node.js 24.x runtime
-- ARM64 architecture
-- Read-only Jira and Confluence scopes
-- `read:graph:issue:jira` for the optional Teamwork Graph path
-
-No Jira or Confluence write scopes are requested.
+This is a fallback integration with a 4-second timeout and bounded result list. It does **not** currently establish that Teamwork Graph is working on an evaluation or production site. If Graph data is unavailable or unsupported, the action reports that status and continues with Jira and Confluence evidence.
 
 ## Project structure
 
@@ -237,38 +225,67 @@ OpsPilot/
     ├── manifest.yml
     ├── package.json
     ├── package-lock.json
+    ├── .gitignore
     ├── src/
-    │   ├── frontend/
-    │   │   └── main-ui-kit/
-    │   │       ├── jira-issue-panel.jsx
-    │   │       ├── jira-global-page.jsx
-    │   │       ├── confluence-context.js
-    │   │       ├── confluence-relevance.js
-    │   │       ├── confluence-ranking.js
-    │   │       ├── confluence-diagnostics.js
-    │   │       └── incident-investigation.js
-    │   └── resolvers/
-    │       ├── jira-issue-panel.js
-    │       ├── jira-global-page.js
-    │       └── rovo-action.js
+    │   ├── jira-global-page.js
+    │   ├── jira-issue-panel.js
+    │   ├── resolvers/
+    │   │   ├── jira-global-page.js
+    │   │   ├── jira-issue-panel.js
+    │   │   └── rovo-action.js
+    │   └── frontend/main-ui-kit/
+    │       ├── jira-global-page.jsx
+    │       ├── jira-issue-panel.jsx
+    │       ├── incident-investigation.js
+    │       ├── confluence-context.js
+    │       ├── confluence-relevance.js
+    │       ├── confluence-ranking.js
+    │       └── confluence-diagnostics.js
     └── tests/
-        ├── confluence-ranking.test.mjs
-        ├── confluence-relevance.test.mjs
         ├── incident-investigation.test.mjs
-        └── rovo-action.test.mjs
+        ├── rovo-action.test.mjs
+        ├── confluence-relevance.test.mjs
+        └── confluence-ranking.test.mjs
 ```
 
-The current Jira global-page module is a basic placeholder. The Jira issue panel is the primary implemented investigation experience.
+The `jira-global-page` module is currently a minimal placeholder. The Jira issue panel is the primary implemented UI.
+
+## Screenshots
+
+The following placeholders are for genuine screenshots to be added after UI verification:
+
+### Jira issue panel
+
+![OpsPilot Jira issue panel - screenshot to be added](./docs/screenshots/opspilot-jira-issue-panel.png)
+
+### Incident investigation output
+
+![OpsPilot incident hypotheses and checklist - screenshot to be added](./docs/screenshots/opspilot-investigation-output.png)
+
+### Rovo Agent conversation
+
+![OpsPilot Rovo Agent - screenshot to be added](./docs/screenshots/opspilot-rovo-agent.png)
+
+### Confluence runbook retrieval
+
+![OpsPilot Confluence evidence - screenshot to be added](./docs/screenshots/opspilot-confluence-evidence.png)
 
 ## Prerequisites
 
-- Node.js 24.x recommended
+- Windows, macOS or Linux
+- Node.js 24.x
 - npm
-- Atlassian Forge CLI 16.1.0 or newer
-- Atlassian developer account
-- Atlassian development site with Jira
-- Confluence connection for Confluence evidence
-- Permission to install development apps on the site
+- Atlassian Forge CLI
+- An Atlassian developer account
+- A development Jira site
+- Permission to install development apps
+- A Confluence application connection if runbook retrieval is needed
+
+No API keys or application secrets need to be added to the repository.
+
+## Installation and setup
+
+The following commands use the repository's actual `forge-app` directory.
 
 Install the Forge CLI:
 
@@ -276,24 +293,23 @@ Install the Forge CLI:
 npm install -g @forge/cli@16.1.0
 ```
 
-Authenticate:
+Authenticate to Atlassian:
 
 ```powershell
 forge login
 ```
 
-## Install and run
-
-From the repository root:
+Install dependencies:
 
 ```powershell
-cd forge-app
+cd D:\Codegeist\OpsPilot\forge-app
 npm install
 ```
 
-Validate the app:
+Review and validate the Forge configuration:
 
 ```powershell
+cd D:\Codegeist\OpsPilot\forge-app
 forge lint
 npm test
 ```
@@ -304,13 +320,13 @@ Deploy to the development environment:
 forge deploy --non-interactive -e development
 ```
 
-If a major-version approval is required:
+If a scope or permission change requires a major-version approval, add the approval flag only when prompted by the deployment process:
 
 ```powershell
 forge deploy --non-interactive -e development --approve MAJOR_VERSION_RULE
 ```
 
-Install or upgrade Jira:
+Install or upgrade the app on a Jira development site:
 
 ```powershell
 forge install --non-interactive --upgrade --site <site-url> --product Jira --environment development --confirm-scopes
@@ -318,135 +334,116 @@ forge install --non-interactive --upgrade --site <site-url> --product Jira --env
 
 For a fresh Jira installation, omit `--upgrade`.
 
-Connect Confluence as the optional product:
+To add Confluence:
 
 ```powershell
 forge install --non-interactive --site <site-url> --product Confluence --environment development --confirm-scopes
 ```
 
-Do not use `--no-verify` for deployment.
+Replace `<site-url>` with the actual development site URL. These commands do not create or claim a public installation link.
 
-## Development and test commands
+## Development and deployment
 
-Run all tests:
+Run tests:
 
 ```powershell
-cd forge-app
+cd D:\Codegeist\OpsPilot\forge-app
 npm test
 ```
 
 Run Forge lint:
 
 ```powershell
-cd forge-app
+cd D:\Codegeist\OpsPilot\forge-app
 npx --yes @forge/cli@16.1.0 lint
 ```
 
-Run the repository patch check:
+Deploy after code or manifest changes:
 
 ```powershell
-git diff --check
+cd D:\Codegeist\OpsPilot\forge-app
+forge deploy --non-interactive -e development
 ```
+
+Reinstall or upgrade when Jira or Confluence scopes or permissions change.
 
 View recent development logs:
 
 ```powershell
-cd forge-app
+cd D:\Codegeist\OpsPilot\forge-app
 forge logs --non-interactive -e development --since 15m --limit 100
 ```
 
-The repository has no separate build script. Forge deploy packages and validates the app.
+There is no separate build script. Forge packages and validates the app during deployment.
 
-## Demo scenarios
+## Testing
 
-### Payment incident: `PLAT-33510`
+The repository's Node.js test suite is focused on deterministic evidence extraction, hypothesis generation, Rovo action behavior and Confluence relevance ranking.
 
-Expected live behavior:
+Run:
 
-- Identify the Payment API
-- Identify HTTP 500 symptoms
-- Retrieve `RB - Billing Health Monitoring`
-- Present deployment regression as a hypothesis, not a confirmed root cause
-- Identify missing deployment diff, logs, metrics and rollback evidence
-- Display a practical investigation checklist
-- Show correct Jira, comment, linked-issue and Confluence links
-- Display `PLAT-33255` as a related issue, not causal evidence
+```powershell
+cd D:\Codegeist\OpsPilot\forge-app
+npm test
+```
 
-This scenario was performed on the development site during live verification.
+### Verified repository scenarios
 
-### Authentication incident: `PLAT-33511`
+| Scenario | Repository verification |
+|---|---|
+| `PLAT-33510` - Payment API HTTP 500 | Payment issue fixture produces a deployment hypothesis, medium confidence when supporting comment and runbook evidence are present, and missing deployment-diff/log/metric evidence. |
+| `PLAT-33511` - Authentication API HTTP 401 | Authentication fixture produces a configuration/token-validation hypothesis and a checklist for signature, issuer, audience, expiry, claims and identity-provider checks. |
+| `PLAT-33255` - unrelated issue | The linked-issue tests preserve `PLAT-33255` as relationship context and verify it is not used as hypothesis evidence. The Confluence tests verify unrelated HR, payroll and stock content is rejected. |
 
-Expected live behavior:
+The suite should also verify that:
 
-- Identify the Authentication Service
-- Identify HTTP 401 symptoms
-- Retrieve `Authentication API HTTP 401 Troubleshooting Runbook`
-- Present token-validation/configuration investigation paths
-- Clearly identify missing configuration values, logs, signing-key checks and identity-provider evidence
-- Display a practical investigation checklist
-- Show correct source links
+- Insufficient evidence produces no unsupported hypothesis.
+- Invalid issue keys are rejected.
+- Linked issues remain separate from supporting evidence.
+- Jira and comment links use the trusted site origin.
+- Confluence failures are reported as partial failures.
+- Teamwork Graph failures return an unavailable status instead of fabricated context.
 
-This scenario was performed on the development site during live verification.
+### Latest verified test result
 
-### Unrelated issue: `PLAT-33255`
+On 2026-12-22, the repository test suite passed:
 
-The unrelated Jira issue `PLAT-33255` was opened and invoked through OpsPilot.
+- `28` tests passed
+- `0` tests failed
+- Forge CLI lint reported no issues
 
-Verified behavior:
+These results verify the checked-out repository. They do not claim a public production deployment or live Teamwork Graph availability.
 
-- No matching Confluence pages were found.
-- No unsupported root-cause hypotheses were generated.
-- No affected service, error code or deployment clue was invented.
-- Only the available Jira issue evidence was displayed.
-- A general investigation checklist was provided.
+## Limitations and current scope
 
-This scenario was performed on the development site during live verification.
-
-### Rovo Agent
-
-On a Jira issue:
-
-1. Open **Ask Rovo**.
-2. Switch to **OpsPilot Incident Assistant**.
-3. Start a new chat.
-4. Enter `Investigate the current Jira incident`.
-5. Verify that the action invokes `get-incident-context`.
-6. Review the incident summary, hypotheses, missing evidence, checklist and source references.
-
-## Current limitations
-
-- Teamwork Graph live retrieval is unavailable on the current evaluation site.
-- The Rovo Agent and action are verified in the development environment, not a production deployment.
-- The current Jira global page is a placeholder.
-- OpsPilot does not modify Jira or Confluence.
 - OpsPilot does not store investigation history.
-- OpsPilot does not use an external LLM service.
-- The repository does not currently include screenshots or a demo video.
+- OpsPilot does not add Jira comments or create follow-up issues.
+- OpsPilot does not execute remediation or change infrastructure.
+- OpsPilot does not call an external LLM directly.
+- The global Jira page module is only a placeholder.
+- Teamwork Graph support is an optional boundary and is not verified as live on the current site.
+- Live Rovo behavior depends on redeployment and installation on a configured development site.
+- Hypotheses are intentionally limited to implemented HTTP 500/5xx deployment patterns and HTTP 401 authentication/configuration patterns.
+- Related historical issue discovery is limited to Jira issue links currently present on the incident.
 
 ## Future improvements
 
-- Enable live Teamwork Graph retrieval when the evaluation environment supports the required operation
-- Add human-approved Jira follow-up actions
-- Preserve investigation history
-- Add more unrelated and insufficient-evidence test cases
-- Improve Rovo response formatting and source-link presentation
-- Add production deployment and installation documentation
-- Add a public demo video and screenshots
+- Live Teamwork Graph retrieval when the API is available
+- Additional incident patterns for latency, database, queue and dependency failures
+- Human-approved Jira actions such as comments and follow-up tasks
+- Investigation history and result reuse
+- Broader evidence extraction for logs and observability systems
+- Improved Rovo response formatting and source presentation
+- Screenshots and a public demo video
+- Production deployment and public installation documentation
 
-## Contribution
+## Project information
 
-Contributions should preserve the existing Forge architecture and the evidence-first investigation behavior.
+- **Project:** OpsPilot
+- **Hackathon:** Atlassian Codegeist 2026
+- **Platform:** Atlassian Forge
+- **Repository:** `PrathikshaVasudevan/OpsPilot`
 
-Before opening a pull request:
+## Acknowledgements
 
-1. Keep application changes inside `forge-app`.
-2. Add focused tests for behavior changes.
-3. Run `npm test`.
-4. Run `npx --yes @forge/cli@16.1.0 lint`.
-5. Run `git diff --check`.
-6. Do not add secrets, tokens or personal account data.
-7. Do not label mock or unavailable Teamwork Graph data as live.
-
-## Verification disclosure
-
-The current README documents only behavior implemented in the repository and verified in the development environment. The Teamwork Graph limitation is deliberately disclosed rather than represented as a successful live integration.
+Built with Atlassian Forge, UI Kit, Jira, Confluence and Rovo APIs. This project uses Atlassian platform capabilities; it is not affiliated with or endorsed by Atlassian.
